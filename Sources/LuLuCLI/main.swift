@@ -14,7 +14,8 @@ class Rule: NSObject, NSSecureCoding {
     @objc var csInfo: NSDictionary?
     @objc var endpointAddr: String?
     @objc var endpointHost: String?
-    @objc var isEndpointAddrRegex: Bool = false
+    // LuLu >= 4.5: EndpointType {0 exact, 1 regex, 2 cidr, 3 glob}, persisted under the legacy key
+    @objc var isEndpointAddrRegex: Int = 0
     @objc var endpointPort: String?
     @objc var type: NSNumber?
     @objc var scope: NSNumber?
@@ -33,8 +34,14 @@ class Rule: NSObject, NSSecureCoding {
         path = decoder.decodeObject(of: NSString.self, forKey: "path") as String?
         name = decoder.decodeObject(of: NSString.self, forKey: "name") as String?
         csInfo = decoder.decodeObject(of: [NSDictionary.self, NSArray.self, NSString.self, NSNumber.self], forKey: "csInfo") as? NSDictionary
-        isEndpointAddrRegex = decoder.decodeBool(forKey: "isEndpointAddrRegex")
         endpointAddr = decoder.decodeObject(of: NSString.self, forKey: "endpointAddr") as String?
+        // LuLu >= 4.5.1 stores an NSNumber object. Older archives stored an inline bool/integer, which
+        // decodeObject(of:) returns as nil; decodeBool/decodeInteger would fail on the other format.
+        if let t = decoder.decodeObject(of: NSNumber.self, forKey: "isEndpointAddrRegex") {
+            isEndpointAddrRegex = t.intValue
+        } else {
+            isEndpointAddrRegex = Rule.endpointType(for: endpointAddr)
+        }
         endpointHost = decoder.decodeObject(of: NSString.self, forKey: "endpointHost") as String?
         endpointPort = decoder.decodeObject(of: NSString.self, forKey: "endpointPort") as String?
         type = decoder.decodeObject(of: NSNumber.self, forKey: "type")
@@ -52,7 +59,7 @@ class Rule: NSObject, NSSecureCoding {
         encoder.encode(path, forKey: "path")
         encoder.encode(name, forKey: "name")
         encoder.encode(csInfo, forKey: "csInfo")
-        encoder.encode(isEndpointAddrRegex, forKey: "isEndpointAddrRegex")
+        encoder.encode(NSNumber(value: isEndpointAddrRegex), forKey: "isEndpointAddrRegex")
         encoder.encode(endpointAddr, forKey: "endpointAddr")
         encoder.encode(endpointHost, forKey: "endpointHost")
         encoder.encode(endpointPort, forKey: "endpointPort")
@@ -62,6 +69,24 @@ class Rule: NSObject, NSSecureCoding {
         encoder.encode(isDisabled, forKey: "isDisabled")
         encoder.encode(creation, forKey: "creation")
         encoder.encode(expiration, forKey: "expiration")
+    }
+
+    // Simplified port of LuLu's endpointTypeForAddress() (Rule.m), for legacy archives only
+    static func endpointType(for addr: String?) -> Int {
+        guard let a = addr, !a.isEmpty, a != "*" else { return 0 }
+        if a.rangeOfCharacter(from: CharacterSet(charactersIn: "\\()[]{}|^$+?")) != nil { return 1 }
+        if a.contains("*") { return 3 }
+        return 0
+    }
+
+    var endpointTypeTag: String {
+        switch isEndpointAddrRegex {
+        case 0: return ""
+        case 1: return " [REGEX]"
+        case 2: return " [CIDR]"
+        case 3: return " [GLOB]"
+        default: return " [ADDRTYPE=\(isEndpointAddrRegex)]"
+        }
     }
 
     var actionString: String {
@@ -148,7 +173,7 @@ func listRules(_ rules: NSDictionary, filter: String? = nil) {
         print("[\(key)]")
         for rule in ruleArray {
             let disabled = rule.isDisabled?.boolValue == true ? " [DISABLED]" : ""
-            let regex = rule.isEndpointAddrRegex ? " [REGEX]" : ""
+            let regex = rule.endpointTypeTag
             print("  \(rule.uuid ?? "no-uuid") | \(rule.actionString) | addr=\(rule.endpointAddr ?? "*") port=\(rule.endpointPort ?? "*") | type=\(rule.typeString)\(disabled)\(regex)")
             if let p = rule.path, p != key {
                 print("    path=\(p)")
@@ -166,7 +191,7 @@ func addRule(_ rules: NSMutableDictionary, key: String, path: String, action: NS
     rule.action = action
     rule.endpointAddr = addr
     rule.endpointPort = port
-    rule.isEndpointAddrRegex = isRegex
+    rule.isEndpointAddrRegex = isRegex ? 1 : 0
     rule.type = RULE_TYPE_USER
     rule.scope = ACTION_SCOPE_ENDPOINT
     rule.creation = Date()
